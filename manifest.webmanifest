@@ -1,0 +1,14 @@
+{
+  "name": "Lama Planner · Blocus",
+  "short_name": "Lama Planner",
+  "description": "Le planner de blocus avec un lama qui étudie avec toi.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#fbf5fc",
+  "theme_color": "#ff9cc7",
+  "lang": "fr",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}
