@@ -252,9 +252,10 @@ function buildDay(day) {
       const base = Math.min(sessionLen, b - t, cap - studied);
       if (base < 25) break;
       const more = +extra[count] || 0;
-      const len = more ? Math.max(base, makeRoom(fixed, t, t + base + more) - t) : base;
+      // more > 0 : session prolongée · more < 0 : session finie plus tôt, la suite avance
+      const len = more > 0 ? Math.max(base, makeRoom(fixed, t, t + base + more) - t) : Math.max(5, base + more);
       made.push({ type: 'study', start: t, end: t + len, idx: count, base });
-      t += len; studied += len; count++;
+      t += len; studied += Math.max(len, base); count++; // finir plus tôt = du temps libre en plus, pas une session en plus
       if (t >= b) break; // la session a pris toute la place : on repart après ce qui suit
       const shortBr = +p.breakMin || 10;
       let long = count % 3 === 0;
@@ -264,7 +265,7 @@ function buildDay(day) {
         made.push({ type: 'break', start: t, end: t + br, title: long ? 'Grande pause' : 'Pause', emoji: long ? '🧃' : '☕', sub: long ? 'Bouge, marche, prends l\'air' : 'Étire-toi, bois de l\'eau' });
         t += br;
       } else {
-        // Après une prolongation, on garde toujours une petite pause avant la suite
+        // Après une durée modifiée, on garde toujours une petite pause avant la suite
         if (more && b - t >= 5 && b - t < 20) { made.push({ type: 'break', start: t, end: b, title: 'Pause', emoji: '☕', sub: 'Étire-toi, bois de l\'eau' }); t = b; }
         break;
       }
@@ -363,7 +364,7 @@ function setExtra(b, min) {
   const day = b.id.split('|')[0];
   updateDay(day, () => {
     const d = { ...((S.extra || {})[day] || {}) };
-    if (min > 0) d[b.idx] = min; else delete d[b.idx];
+    if (min) d[b.idx] = min; else delete d[b.idx];
     S.extra = { ...(S.extra || {}), [day]: d };
   });
 }
@@ -388,6 +389,21 @@ function extendBlock(id, add, realEnd) {
   toast(`⏱ <b>Prolongé jusqu'à ${fmt(nb.end)}</b>${got < add ? ` (${got} min max ici)` : ''} · le reste de la journée est mis à jour`);
   return got;
 }
+// Fait finir une session à l'heure réelle : le reste de la journée avance ou recule.
+function setEnd(id, end) {
+  const b = findBlock(id), day = id.split('|')[0];
+  if (!b || b.type !== 'study' || day !== todayKey() || S.log[id]) return false;
+  end = Math.ceil(end / 5) * 5;
+  // Session d'un autre moment de la journée (rattrapage, ou prise à l'avance) : on ne touche pas au planning
+  if (nowMin() < b.start || nowMin() > b.end + 60 || end < b.start + 5 || Math.abs(end - b.end) < 5) return false;
+  if (getDayBlocks(day).some(x => x.type === 'study' && x.start >= b.end && S.log[x.id])) return false;
+  setExtra(b, end - b.start - b.base);
+  const nb = findBlock(id);
+  if (nb.end < end) setExtra(nb, nb.end - nb.start - nb.base); // bloqué par un loisir ou un examen
+  return nb.end !== b.end;
+}
+const tellEnd = early => toast(early ? '⏱ <b>Fini plus tôt !</b> La suite de la journée est avancée' : '⏱ Planning mis à jour avec l\'heure réelle');
+
 function extendForm(id) {
   const b = findBlock(id); if (!b) return;
   const c = blockCourse(b);
@@ -395,7 +411,7 @@ function extendForm(id) {
     <div class="modal-head"><h2>Prolonger la session ⏱</h2><button type="button" class="icon-btn" data-action="close-modal" aria-label="Fermer">✕</button></div>
     <p class="muted">${c ? `<b>${esc(c.name)}</b> · ` : ''}${fmt(b.start)} – ${fmt(b.end)}. Prends le temps de finir ton chapitre : les pauses, le repas et les sessions suivantes se décalent. Tes loisirs et tes examens ne bougent pas.</p>
     <div class="ext-grid">${[10, 15, 20, 30, 45, 60].map(m => `<button type="button" class="btn ghost" data-action="extend" data-id="${id}" data-min="${m}">+ ${dur(m)}</button>`).join('')}</div>
-    ${b.end - b.start > b.base ? `<button type="button" class="link-btn" data-action="extend-reset" data-id="${id}">Remettre la durée normale (${dur(b.base)})</button>` : ''}
+    ${b.end - b.start !== b.base ? `<button type="button" class="link-btn" data-action="extend-reset" data-id="${id}">Remettre la durée normale (${dur(b.base)})</button>` : ''}
   </div>`);
 }
 
@@ -1255,7 +1271,11 @@ function toggleBlock(id) {
   if (!b) return;
   const day = id.split('|')[0];
   if (day > todayKey()) return;
-  if (S.log[id]) { removeLog(id); return; }
+  if (S.log[id]) {
+    removeLog(id);
+    if (b.type === 'study' && b.end - b.start < b.base) { setExtra(b, 0); save(); render(); }
+    return;
+  }
   if (b.type === 'study') { S.courses.length ? studyForm(id, 'log') : courseForm(); return; }
   addLog(id, { date: day, type: b.type, courseId: b.courseId || null, min: b.end - b.start }, b.title, b.emoji);
 }
@@ -1271,7 +1291,8 @@ function studyForm(id, mode, minutes) {
   const b = findBlock(id); if (!b) return;
   const day = id.split('|')[0];
   const sel = (S.pick || {})[id] || null;
-  const len = minutes || (b.end - b.start);
+  const going = day === todayKey() && nowMin() >= b.start + 5 && nowMin() < b.end; // cochée avant la fin prévue
+  const len = minutes || (going ? Math.max(5, Math.round((nowMin() - b.start) / 5) * 5) : b.end - b.start);
   const titles = { pick: 'Quel cours pour cette période ? 📚', focus: 'Quel cours tu étudies ? 📚', log: 'Qu\'as-tu étudié ? ✍️' };
   const btn = { pick: 'Choisir', focus: 'Lancer le focus ▶', log: 'Enregistrer ✓' };
   openModal(`<form id="studyForm" class="form" data-id="${id}" data-mode="${mode}">
@@ -1372,7 +1393,8 @@ function startFocus(id) {
 function beginFocus(id) {
   const b = findBlock(id); if (!b) return;
   const total = (b.end - b.start) * 60;
-  S.timer = { id, total, endAt: Date.now() + total * 1000, paused: false, left: total };
+  S.timer = { id, total, endAt: Date.now() + total * 1000, paused: false, left: total, idx: b.idx, before: b.end - b.start - b.base };
+  if (nowMin() > b.start + 3 && setEnd(id, nowMin() + total / 60)) tellEnd(false); // commencée en retard
   save(); renderFocus(); render();
   if (notifState() === 'default') { try { const r = Notification.requestPermission(); if (r && r.catch) r.catch(() => {}); } catch (e) { /* ancien navigateur */ } }
 }
@@ -1438,7 +1460,10 @@ function updateFocus() {
 function finishFocus(auto) {
   const T = S.timer; if (!T) return;
   const studied = Math.max(5, Math.round((T.total - timeLeft()) / 60 / 5) * 5);
-  S.timer = null; save();
+  const was = findBlock(T.id), wasEnd = was ? was.end : 0;
+  S.timer = null;
+  if (was && !(nowMin() >= wasEnd && nowMin() <= wasEnd + 3) && setEnd(T.id, nowMin())) tellEnd(findBlock(T.id).end < wasEnd);
+  save();
   document.title = 'Lama Planner · Blocus';
   renderFocus(); render();
   if (!S.log[T.id]) studyForm(T.id, 'log', studied);
@@ -1505,7 +1530,11 @@ document.addEventListener('click', e => {
       save(); el.textContent = T.paused ? '▶ Reprendre' : '⏸ Pause'; updateFocus(); break;
     }
     case 'timer-done': finishFocus(false); break;
-    case 'timer-quit': if (confirm('Quitter le mode focus ? La session ne sera pas cochée.')) { S.timer = null; save(); document.title = 'Lama Planner · Blocus'; renderFocus(); render(); } break;
+    case 'timer-quit': if (confirm('Quitter le mode focus ? La session ne sera pas cochée.')) {
+      const T = S.timer, b = T && findBlock(T.id); S.timer = null;
+      if (b && T.before !== undefined) setExtra(b, T.before); // rien n'a été étudié : durée d'avant
+      save(); document.title = 'Lama Planner · Blocus'; renderFocus(); render();
+    } break;
     case 'export': {
       const blob = new Blob([JSON.stringify(S, null, 2)], { type: 'application/json' });
       const aEl = document.createElement('a'); aEl.href = URL.createObjectURL(blob); aEl.download = `lama-planner-${todayKey()}.json`; aEl.click();
@@ -1536,7 +1565,9 @@ document.addEventListener('submit', e => {
     if (mode === 'pick') { save(); render(); }
     else if (mode === 'focus') beginFocus(id);
     else {
-      const min = Math.max(5, +fd.get('min') || 50);
+      const min = Math.max(5, +fd.get('min') || 50), blk = findBlock(id);
+      if (blk && nowMin() < blk.end && setEnd(id, nowMin())) tellEnd(true);
+
       addLog(id, { date: id.split('|')[0], type: 'study', courseId, min, note: String(fd.get('note') || '').trim() }, course(courseId).name, '📚');
     }
   }
