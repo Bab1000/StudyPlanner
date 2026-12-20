@@ -21,7 +21,7 @@ const DIFF = [null,
   { l: 'Difficile', e: '🔥' },
   { l: 'Très difficile', e: '🌋' },
 ];
-const HOBBY_EMOJIS = ['🐴', '🏸', '🎾', '🏊‍♀️', '🧘‍♀️', '🏃‍♀️', '🚴‍♀️', '💃', '🎨', '🎹', '🎤', '📖', '🎬', '🍰', '☕', '👯‍♀️', '🛍️', '🌳', '🎮', '⚽'];
+const HOBBY_EMOJIS = ['🐴', '🏸', '🎾', '🏊‍♀️', '🧘‍♀️', '🏃‍♀️', '🚴‍♀️', '💃', '🎨', '🎹', '🎤', '📖', '🎬', '🍰', '☕', '👯‍♀️', '🛍️', '🌳', '🎮', '⚽', '🎂', '🍽️', '🎁', '🩺', '🚆', '✨'];
 
 const TYPE_COLOR = {
   routine: '#ffb86b', meal: '#3fcf9f', break: '#8fb2ff', hobby: '#ff6fae', free: '#c4b5fd',
@@ -91,12 +91,13 @@ function defaults() {
       wake: '07:30', studyStart: '09:00', studyEnd: '18:30',
       lunch: '12:30', lunchDur: 60, dinner: '19:30', sleep: '23:00',
       sessionMin: 50, breakMin: 10, longBreakMin: 25,
-      maxStudyHours: 7, restDay: 0, restFrom: '14:00', daysOff: [],
+      maxStudyHours: 7, restDay: 0, restFrom: '14:00', daysOff: [], notifs: true,
     },
     courses: [],
     hobbies: [],
     log: {},
     pick: {},
+    extra: {}, // prolongations : { 'AAAA-MM-JJ': { numéro de la session: minutes } }
     llama: { knowledge: 60, joy: 75, energy: 75, last: Date.now(), equipped: [], pets: 0 },
     timer: null,
     ui: { view: 'today', day: null, week: 0 },
@@ -145,11 +146,12 @@ function gaps(from, to, fixed) {
 
 // Quand deux blocs fixes se chevauchent, le plus important gagne :
 // un repas est déplacé juste avant (ou après), les autres sont raccourcis.
-const PRIO = { exam: 10, calm: 9, hobby: 8, meal: 7, detente: 5, routine: 3, sleep: 3 };
+const PRIO = { exam: 10, calm: 9, once: 8.5, hobby: 8, meal: 7, detente: 5, routine: 3, sleep: 3 };
+const prio = f => PRIO[f.once ? 'once' : f.type] || 0;
 function resolveOverlaps(fixed) {
   const kept = [];
   const hits = (s, e) => kept.filter(k => k.start < e && k.end > s);
-  for (const f of [...fixed].sort((a, b) => (PRIO[b.type] || 0) - (PRIO[a.type] || 0) || a.start - b.start)) {
+  for (const f of [...fixed].sort((a, b) => prio(b) - prio(a) || a.start - b.start)) {
     const over = hits(f.start, f.end);
     if (!over.length) { kept.push(f); continue; }
     if (f.type === 'meal') {
@@ -170,6 +172,29 @@ function resolveOverlaps(fixed) {
 
 const FREE = (start, end, title = 'Temps libre', emoji = '🌷', sub = 'Lis, appelle quelqu\'un, fais ce qui te fait du bien') =>
   ({ type: 'free', start, end, title, emoji, sub });
+
+// Un loisir revient chaque semaine (days) ou n'a lieu qu'une fois (date)
+const hobbyOn = (h, day) => h.date ? h.date === day : (h.days || []).includes(parseKey(day).getDay());
+
+// Une session prolongée déborde sur ce qui suit : les repas et le repos se décalent,
+// mais les loisirs, les examens et le dodo ne bougent pas. Renvoie la fin possible.
+const HARD = new Set(['hobby', 'exam', 'calm', 'detente', 'sleep']);
+function makeRoom(fixed, from, end) {
+  const limit = Math.min(...fixed.filter(f => HARD.has(f.type) && f.start >= from).map(f => f.start));
+  end = Math.min(end, limit);
+  for (const f of [...fixed].sort((a, b) => a.start - b.start)) {
+    if (f.start < from || f.start >= end || HARD.has(f.type)) continue;
+    if (f.type === 'meal') {
+      const d = f.end - f.start;
+      end = Math.min(end, limit - Math.min(d, 30));
+      f.start = end; f.end = Math.min(end + d, limit);
+    } else {
+      f.start = end;
+      if (f.end - f.start < 20) fixed.splice(fixed.indexOf(f), 1);
+    }
+  }
+  return end;
+}
 
 function buildDay(day) {
   const p = S.profile, wd = parseKey(day).getDay();
@@ -193,9 +218,9 @@ function buildDay(day) {
   });
 
   S.hobbies.forEach(h => {
-    if ((h.days || []).includes(wd)) {
+    if (hobbyOn(h, day)) {
       const st = toMin(h.time || '17:00');
-      F({ type: 'hobby', start: st, end: st + (+h.duration || 60), title: h.name, emoji: h.emoji || '✨', sub: 'Ton moment à toi', hobbyId: h.id });
+      F({ type: 'hobby', start: st, end: st + (+h.duration || 60), title: h.name, emoji: h.emoji || '✨', sub: 'Ton moment à toi', hobbyId: h.id, once: !!h.date });
     }
   });
 
@@ -214,30 +239,40 @@ function buildDay(day) {
     });
   }
 
-  const out = [...fixed];
+  const made = [], extra = (S.extra || {})[day] || {};
   const examDay = exams.length > 0;
   const cap = (+p.maxStudyHours || 7) * 60 * (examDay ? 0.5 : 1);
   let studied = 0, count = 0;
   const sessionLen = +p.sessionMin || 50;
 
-  for (const [a, b] of gaps(sS, sE, fixed)) {
+  for (let from = sS, gap; (gap = gaps(from, sE, fixed)[0]);) {
+    const [a, b] = gap;
     let t = a;
     while (b - t >= 25 && studied < cap) {
-      const len = Math.min(sessionLen, b - t, cap - studied);
-      if (len < 25) break;
-      out.push({ type: 'study', start: t, end: t + len });
+      const base = Math.min(sessionLen, b - t, cap - studied);
+      if (base < 25) break;
+      const more = +extra[count] || 0;
+      const len = more ? Math.max(base, makeRoom(fixed, t, t + base + more) - t) : base;
+      made.push({ type: 'study', start: t, end: t + len, idx: count, base });
       t += len; studied += len; count++;
+      if (t >= b) break; // la session a pris toute la place : on repart après ce qui suit
       const shortBr = +p.breakMin || 10;
       let long = count % 3 === 0;
       if (long && b - t < (+p.longBreakMin || 25) + 25) long = false; // pas la place : petite pause
       const br = long ? (+p.longBreakMin || 25) : shortBr;
       if (b - t >= br + 25 && studied < cap) {
-        out.push({ type: 'break', start: t, end: t + br, title: long ? 'Grande pause' : 'Pause', emoji: long ? '🧃' : '☕', sub: long ? 'Bouge, marche, prends l\'air' : 'Étire-toi, bois de l\'eau' });
+        made.push({ type: 'break', start: t, end: t + br, title: long ? 'Grande pause' : 'Pause', emoji: long ? '🧃' : '☕', sub: long ? 'Bouge, marche, prends l\'air' : 'Étire-toi, bois de l\'eau' });
         t += br;
-      } else break;
+      } else {
+        // Après une prolongation, on garde toujours une petite pause avant la suite
+        if (more && b - t >= 5 && b - t < 20) { made.push({ type: 'break', start: t, end: b, title: 'Pause', emoji: '☕', sub: 'Étire-toi, bois de l\'eau' }); t = b; }
+        break;
+      }
     }
-    if (b - t >= 20) out.push(FREE(t, b));
+    if (b - t >= 20) made.push(FREE(t, b));
+    from = Math.max(t, b);
   }
+  const out = [...fixed, ...made];
 
   // Soirée
   gaps(sE, sleep - 30, out).forEach(([a, b]) => { if (b - a >= 20) out.push(FREE(a, b, 'Soirée libre', '🛋️', 'Série, amis, bain chaud… tu l\'as mérité')); });
@@ -302,6 +337,67 @@ function findBlock(id) {
 }
 // Le cours d'une période : celui noté dans le journal, sinon celui choisi à l'avance
 const blockCourse = b => (b && b.type === 'study') ? course((S.log[b.id] && S.log[b.id].courseId) || (S.pick || {})[b.id]) : (b && b.courseId ? course(b.courseId) : null);
+
+/* ---------- Prolonger une session ---------- */
+// Les identifiants des blocs contiennent leur heure : quand la journée se décale,
+// on déplace aussi les cours choisis et les blocs cochés vers les nouveaux horaires.
+function updateDay(day, change) {
+  const label = list => {
+    const n = {};
+    return list.map(b => { const k = b.type === 'meal' || b.type === 'hobby' ? `${b.type}|${b.title}` : b.type; n[k] = (n[k] || 0) + 1; return [`${k}#${n[k]}`, b.id]; });
+  };
+  const before = label(getDayBlocks(day));
+  change(); invalidate();
+  const after = new Map(label(getDayBlocks(day)));
+  const ids = new Map(before.map(([k, id]) => [id, after.get(k)]));
+  const move = (obj, lost) => Object.fromEntries(Object.entries(obj || {}).flatMap(([id, v]) => {
+    if (!ids.has(id)) return [[id, v]];
+    const to = ids.get(id) || lost(v);
+    return to ? [[to, v]] : [];
+  }));
+  S.log = move(S.log, () => `manual|${uid()}`); // jamais perdre du temps étudié
+  S.pick = move(S.pick, () => null);
+  if (S.timer && ids.get(S.timer.id)) S.timer.id = ids.get(S.timer.id);
+}
+function setExtra(b, min) {
+  const day = b.id.split('|')[0];
+  updateDay(day, () => {
+    const d = { ...((S.extra || {})[day] || {}) };
+    if (min > 0) d[b.idx] = min; else delete d[b.idx];
+    S.extra = { ...(S.extra || {}), [day]: d };
+  });
+}
+// Ajoute des minutes à une session. realEnd = fin réelle du minuteur, si elle a commencé en retard.
+// Renvoie le nombre de minutes réellement gagnées (0 si c'est impossible).
+function extendBlock(id, add, realEnd) {
+  const b = findBlock(id); if (!b || b.type !== 'study') return 0;
+  const late = (realEnd || 0) - b.end;
+  const target = b.end + add + (late > 3 && late <= 60 ? Math.ceil(late / 5) * 5 : 0);
+  const old = b.end - b.start - b.base;
+  setExtra(b, target - b.start - b.base);
+  const nb = findBlock(id);
+  const got = add - (target - nb.end);
+  if (got < 5) {
+    setExtra(nb, old); save(); render();
+    const next = getDayBlocks(id.split('|')[0]).find(x => x.start >= b.end && HARD.has(x.type));
+    toast(`😕 Pas possible d'ajouter du temps ici${next ? ` : ${esc(next.title)} à ${fmt(next.start)}` : ''}`);
+    return 0;
+  }
+  if (got < add) setExtra(nb, nb.end - nb.start - nb.base);
+  save(); render();
+  toast(`⏱ <b>Prolongé jusqu'à ${fmt(nb.end)}</b>${got < add ? ` (${got} min max ici)` : ''} · le reste de la journée est mis à jour`);
+  return got;
+}
+function extendForm(id) {
+  const b = findBlock(id); if (!b) return;
+  const c = blockCourse(b);
+  openModal(`<div class="form">
+    <div class="modal-head"><h2>Prolonger la session ⏱</h2><button type="button" class="icon-btn" data-action="close-modal" aria-label="Fermer">✕</button></div>
+    <p class="muted">${c ? `<b>${esc(c.name)}</b> · ` : ''}${fmt(b.start)} – ${fmt(b.end)}. Prends le temps de finir ton chapitre : les pauses, le repas et les sessions suivantes se décalent. Tes loisirs et tes examens ne bougent pas.</p>
+    <div class="ext-grid">${[10, 15, 20, 30, 45, 60].map(m => `<button type="button" class="btn ghost" data-action="extend" data-id="${id}" data-min="${m}">+ ${dur(m)}</button>`).join('')}</div>
+    ${b.end - b.start > b.base ? `<button type="button" class="link-btn" data-action="extend-reset" data-id="${id}">Remettre la durée normale (${dur(b.base)})</button>` : ''}
+  </div>`);
+}
 
 function courseEntries(cid) {
   return Object.entries(S.log).filter(([, e]) => e.type === 'study' && e.courseId === cid)
@@ -412,7 +508,7 @@ function llamaMessage() {
   if (isNight(nowMin())) return 'Zzz… on se repose, demain on assure 💤';
   if (L.energy < 25) return 'Je suis épuisé… une vraie pause ? 😴';
   if (L.joy < 25) {
-    const h = S.hobbies[0];
+    const h = S.hobbies.find(x => !x.date);
     return h ? `Et si on allait faire ${h.name.toLowerCase()} ? J'ai besoin de me défouler ${h.emoji}` : 'J\'ai besoin d\'un peu de fun… ajoute un loisir ! 🎈';
   }
   if (L.knowledge < 25) return 'Mon cerveau a faim de savoir 📚 On s\'y remet ?';
@@ -592,7 +688,7 @@ function blockHTML(b, day) {
       : `Cours choisi · ${dur(b.end - b.start)}`;
   }
   const pickBtn = study && !done && day >= today && S.courses.length
-    ? `<button class="pick-btn" data-action="pick" data-id="${b.id}">${c ? 'Changer' : 'Choisir le cours'}</button>` : '';
+    ? `<button class="pick-btn" data-action="pick" data-id="${b.id}">${c ? 'Changer' : 'Choisir le cours'}</button> <button class="pick-btn ext" data-action="extend-form" data-id="${b.id}">⏱ Prolonger</button>` : '';
   return `<div class="blk t-${b.type}${isNow ? ' now' : ''}${done ? ' done' : ''}${past && !done && canCheck ? ' past' : ''}${study && !c ? ' unpicked' : ''}" style="--c:${color}" ${isNow ? 'id="nowBlock"' : ''}>
     <div class="blk-time"><b>${fmt(b.start)}</b><span>${fmt(b.end)}</span></div>
     <div class="blk-card">
@@ -671,6 +767,8 @@ function viewToday() {
         <span>✅ <b>${done}/${checkable.length}</b> fait</span>
         ${subjects.length ? `<span class="subj">${subjects.map(c => `<i style="--c:${c.color}">${esc(c.name)}</i>`).join('')}</span>` : ''}
         ${isToday && S.courses.length ? '<button class="link-btn" data-action="log-manual">+ Étude hors planning</button>' : ''}
+        <button class="link-btn" data-action="add-once" data-day="${day}">+ Activité ce jour-là</button>
+        ${isToday && notifState() === 'default' ? '<button class="link-btn" data-action="notif-on">🔔 Activer les rappels</button>' : ''}
       </div>
       <div class="timeline">${blocks.map(b => blockHTML(b, day)).join('')}</div>
     </section>
@@ -800,21 +898,26 @@ function viewCourses() {
 }
 
 function viewHobbies() {
-  const card = h => `<article class="card hobby">
+  const today = todayKey();
+  const card = h => `<article class="card hobby${h.date && h.date < today ? ' is-past' : ''}">
     <div class="hobby-e">${h.emoji}</div>
-    <div class="hobby-txt"><h3>${esc(h.name)}</h3><p>${WEEK_ORDER.filter(d => h.days.includes(d)).map(d => DAYS_SHORT[d]).join(' · ') || 'Aucun jour'}</p><small>🕐 ${h.time} · ${dur(+h.duration)}</small></div>
+    <div class="hobby-txt"><h3>${esc(h.name)}</h3><p>${h.date ? `📌 ${longDate(h.date)}` : WEEK_ORDER.filter(d => h.days.includes(d)).map(d => DAYS_SHORT[d]).join(' · ') || 'Aucun jour'}</p><small>🕐 ${h.time} · ${dur(+h.duration)}</small></div>
     <div class="row-actions col">
       <button class="btn tiny ghost" data-action="edit-hobby" data-id="${h.id}">Modifier</button>
       <button class="btn tiny danger" data-action="del-hobby" data-id="${h.id}">Supprimer</button>
     </div>
   </article>`;
+  const weekly = S.hobbies.filter(h => !h.date);
+  const once = S.hobbies.filter(h => h.date && h.date >= today).sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
+  const past = S.hobbies.filter(h => h.date && h.date < today).sort((a, b) => b.date.localeCompare(a.date));
+  const group = (title, list) => list.length ? `<h2 class="section-h">${title}</h2><div class="cards-grid">${list.map(card).join('')}</div>` : '';
   return `
   <header class="page-head">
     <div><p class="eyebrow">Ton équilibre</p><h1>Loisirs <span class="sparkle">💖</span></h1>
     <p class="lead">Ce sont des moments sacrés : le planning s'organise autour d'eux. Chaque loisir fait le bonheur de ${esc(S.profile.llamaName || 'ton lama')} 🦙</p></div>
     <button class="btn primary" data-action="add-hobby">+ Ajouter un loisir</button>
   </header>
-  ${S.hobbies.length ? `<div class="cards-grid">${S.hobbies.map(card).join('')}</div>` : `<div class="card empty"><div class="empty-e">🐴🏸</div><h3>Pas encore de loisir</h3><p>Cheval, badminton, danse, piscine… choisis tes jours et tes heures.</p><button class="btn primary" data-action="add-hobby">+ Ajouter un loisir</button></div>`}`;
+  ${S.hobbies.length ? group('Chaque semaine 🔁', weekly) + group('Une seule fois 📌', once) + group('Déjà passé', past) : `<div class="card empty"><div class="empty-e">🐴🏸</div><h3>Pas encore de loisir</h3><p>Cheval, badminton, danse, piscine… choisis tes jours et tes heures.</p><button class="btn primary" data-action="add-hobby">+ Ajouter un loisir</button></div>`}`;
 }
 
 function viewLlama() {
@@ -909,6 +1012,7 @@ function viewSettings() {
       <div class="off-add"><input type="date" id="offDate" min="${todayKey()}"><button type="button" class="btn ghost" data-action="add-off">+ Ajouter</button></div>
       <div class="off-list">${(p.daysOff || []).slice().sort().map(d => `<span class="off-chip">${longDate(d)}<button type="button" data-action="del-off" data-day="${d}" aria-label="Retirer">✕</button></span>`).join('') || '<span class="muted">Aucun jour off (Noël, anniversaire, Nouvel An…)</span>'}</div>
     </section>
+    ${notifCard()}
     <section class="card">
       <h3>💾 Données</h3>
       <p class="hint">Tes données restent sur cet appareil. Fais une sauvegarde pour les transférer sur un autre.</p>
@@ -956,16 +1060,21 @@ function courseForm(c) {
   </form>`);
 }
 
-function hobbyForm(h) {
-  const v = h || { name: '', emoji: '🐴', days: [3], time: '17:00', duration: 90 };
+function hobbyForm(h, day) {
+  const v = h || { name: '', emoji: day ? '✨' : '🐴', days: day ? [] : [3], date: day || null, time: '17:00', duration: 90 };
   openModal(`<form id="hobbyForm" class="form" data-id="${h ? h.id : ''}">
-    <div class="modal-head"><h2>${h ? 'Modifier le loisir' : 'Nouveau loisir'} 💖</h2><button type="button" class="icon-btn" data-action="close-modal" aria-label="Fermer">✕</button></div>
-    <label>Nom du loisir<input name="name" required maxlength="30" placeholder="Ex : Cheval, Badminton…" value="${esc(v.name)}"></label>
+    <div class="modal-head"><h2>${h ? 'Modifier l\'activité' : 'Nouvelle activité'} 💖</h2><button type="button" class="icon-btn" data-action="close-modal" aria-label="Fermer">✕</button></div>
+    <label>Nom de l'activité<input name="name" required maxlength="30" placeholder="Ex : Cheval, anniversaire, dentiste…" value="${esc(v.name)}"></label>
     <fieldset><legend>Icône</legend><div class="emoji-pick">${HOBBY_EMOJIS.map(e => `<label><input type="radio" name="emoji" value="${e}" ${v.emoji === e ? 'checked' : ''}><span>${e}</span></label>`).join('')}</div></fieldset>
-    <fieldset><legend>Quels jours ?</legend><div class="days-pick">${WEEK_ORDER.map(d => `<label><input type="checkbox" name="days" value="${d}" ${v.days.includes(d) ? 'checked' : ''}><span>${DAYS_SHORT[d]}</span></label>`).join('')}</div></fieldset>
+    <fieldset><legend>Quand ?</legend><div class="freq-pick">
+      <label><input type="radio" name="freq" value="week" ${v.date ? '' : 'checked'}><span>🔁 Chaque semaine</span></label>
+      <label><input type="radio" name="freq" value="once" ${v.date ? 'checked' : ''}><span>📌 Une seule fois</span></label>
+    </div></fieldset>
+    <label class="f-once${v.date ? '' : ' hidden'}">Date<input type="date" name="date" value="${v.date || todayKey()}"></label>
+    <fieldset class="f-week${v.date ? ' hidden' : ''}"><legend>Quels jours ?</legend><div class="days-pick">${WEEK_ORDER.map(d => `<label><input type="checkbox" name="days" value="${d}" ${v.days.includes(d) ? 'checked' : ''}><span>${DAYS_SHORT[d]}</span></label>`).join('')}</div></fieldset>
     <div class="fgrid">
       <label>Heure de début<input type="time" name="time" required value="${v.time}"></label>
-      <label>Durée (min)<input type="number" name="duration" min="15" max="480" step="15" required value="${v.duration}"></label>
+      <label>Durée (min)<input type="number" name="duration" min="15" max="900" step="5" required value="${v.duration}"></label>
     </div>
     <div class="form-actions"><button type="button" class="btn ghost" data-action="close-modal">Annuler</button><button class="btn primary" type="submit">Enregistrer</button></div>
   </form>`);
@@ -1008,9 +1117,98 @@ function confetti(n = 90) {
   document.body.appendChild(box);
   setTimeout(() => box.remove(), 4500);
 }
-function chime() {
+// Les téléphones n'autorisent le son qu'après un premier appui sur l'écran : on garde donc le même contexte audio
+let AUDIO = null;
+function wakeAudio() {
   try {
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    AUDIO = AUDIO || new (window.AudioContext || window.webkitAudioContext)();
+    if (AUDIO.state !== 'running') AUDIO.resume().catch(() => {});
+  } catch (e) { /* pas de son, pas grave */ }
+}
+document.addEventListener('click', wakeAudio);
+
+/* ---------- Notifications ---------- */
+const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent || '') || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+// 'on' | 'off' (coupées dans l'app) | 'default' (à autoriser) | 'denied' (refusées) | 'ios' (à installer d'abord) | 'none'
+function notifState() {
+  if (!('Notification' in window)) return isIOS() ? 'ios' : 'none';
+  if (Notification.permission === 'denied') return 'denied';
+  if (Notification.permission !== 'granted') return 'default';
+  return S.profile.notifs === false ? 'off' : 'on';
+}
+async function notify(title, body, tag) {
+  if (notifState() !== 'on') return false;
+  const opt = { body, icon: 'icon-192.png', tag, renotify: true, vibrate: [150, 80, 150], lang: 'fr' };
+  try { // Android et iPhone n'acceptent que les notifications envoyées par le service worker
+    const reg = 'serviceWorker' in navigator && location.protocol.startsWith('http') && await navigator.serviceWorker.getRegistration();
+    if (reg && reg.active) { await reg.showNotification(title, opt); return true; }
+  } catch (e) { console.warn(e); }
+  try { new Notification(title, { body, icon: 'icon-192.png', tag }); return true; } catch (e) { console.warn(e); return false; }
+}
+async function enableNotifs() {
+  S.profile.notifs = true; save();
+  if (notifState() === 'default') { try { await Notification.requestPermission(); } catch (e) { console.warn(e); } }
+  render();
+  const st = notifState();
+  if (st === 'on') testNotif();
+  else toast(st === 'denied' ? '🔕 Notifications refusées : regarde dans Réglages comment les réactiver' : 'Notifications pas encore autorisées');
+}
+async function testNotif() {
+  const ok = await notify('Ça marche ! 🦙', `${S.profile.llamaName || 'Lulu'} te préviendra pour l'étude, les pauses et les loisirs.`, 'test');
+  toast(ok ? '🔔 Notification envoyée' : '😕 Le téléphone a refusé la notification');
+}
+function notifCard() {
+  const st = notifState();
+  const body = {
+    on: '<p class="hint">✅ Activées : début des sessions, pauses, repas, loisirs (15 min avant) et fin du mode focus.</p><div class="row-actions"><button type="button" class="btn ghost" data-action="notif-test">Tester</button><button type="button" class="btn ghost" data-action="notif-off">Couper</button></div>',
+    off: '<p class="hint">Les rappels sont coupés.</p><div class="row-actions"><button type="button" class="btn primary" data-action="notif-on">Activer les rappels</button></div>',
+    default: '<p class="hint">Un rappel au début des sessions, des pauses et des loisirs.</p><div class="row-actions"><button type="button" class="btn primary" data-action="notif-on">Activer les rappels</button></div>',
+    denied: '<p class="hint">🔕 Les notifications sont bloquées pour cette app. Réactive-les dans les réglages du téléphone (Notifications → Lama Planner) ou dans ceux du navigateur, puis rouvre l\'app.</p>',
+    ios: '<p class="hint">Sur iPhone, il faut d\'abord installer l\'app : dans Safari, Partager → <b>Sur l\'écran d\'accueil</b>, puis ouvre-la depuis l\'icône (iOS 16.4 minimum).</p>',
+    none: '<p class="hint">Ce navigateur ne permet pas les notifications.</p>',
+  }[st];
+  return `<section class="card"><h3>🔔 Rappels</h3>${body}<p class="hint">⚠️ L'app doit rester ouverte : si elle est fermée ou si le téléphone est verrouillé, le rappel peut ne pas arriver. En mode focus, l'écran reste allumé pour ça.</p></section>`;
+}
+const REMIND = {
+  study: b => ['C\'est l\'heure d\'étudier 📚', blockCourse(b) ? `${blockCourse(b).name}, jusqu'à ${fmt(b.end)}` : `Choisis ton cours, jusqu'à ${fmt(b.end)}`],
+  break: b => [`${b.title} ${b.emoji}`, `${b.sub} · reprise vers ${fmt(b.end)}`],
+  meal: b => [`${b.title} ${b.emoji}`, b.sub],
+  hobby: b => [`${b.title} à ${fmt(b.start)} ${b.emoji}`, 'Prépare-toi, c\'est ton moment !'],
+  calm: b => [`Prépare-toi pour ton examen 🎓`, b.sub],
+  sleep: b => [`${b.title} ${b.emoji}`, b.sub],
+};
+function checkReminders() {
+  if (notifState() !== 'on') return;
+  const day = todayKey(), m = nowMin();
+  for (const b of getDayBlocks(day)) {
+    const make = REMIND[b.type]; if (!make || S.log[b.id]) continue;
+    const at = b.start - (['hobby', 'calm'].includes(b.type) ? 15 : 0);
+    if (m < at || m > at + 4) continue;
+    if (S.timer && ['study', 'break'].includes(b.type)) continue; // le minuteur s'en charge
+    const seen = S.notified && S.notified.day === day ? S.notified.ids : [];
+    if (seen.includes(b.id)) continue;
+    S.notified = { day, ids: [...seen, b.id] }; save();
+    const [t, d] = make(b);
+    notify(t, d, 'rappel');
+    if (document.visibilityState === 'visible') { chime(); toast(`🔔 <b>${esc(t)}</b>`); }
+  }
+}
+
+/* ---------- Écran allumé pendant le mode focus ---------- */
+let WAKE = null;
+async function keepAwake(on) {
+  try {
+    if (!on) { const w = WAKE; WAKE = null; if (w) await w.release(); return; }
+    if (!('wakeLock' in navigator) || (WAKE && !WAKE.released)) return;
+    WAKE = await navigator.wakeLock.request('screen');
+    if (!S.timer) keepAwake(false);
+  } catch (e) { /* batterie faible ou non supporté */ }
+}
+
+function chime() {
+  wakeAudio();
+  try {
+    const ctx = AUDIO;
     [659, 784, 988].forEach((f, i) => {
       const o = ctx.createOscillator(), g = ctx.createGain();
       o.type = 'sine'; o.frequency.value = f;
@@ -1081,6 +1279,7 @@ function studyForm(id, mode, minutes) {
     <p class="muted">${b.sub && b.sub.startsWith('Veille') ? `🔥 ${esc(b.sub)} · ` : ''}${fmt(b.start)} – ${fmt(b.end)}, ${longDate(day)}</p>
     <fieldset><legend>Cours</legend>${coursePicker(sel, day)}</fieldset>
     ${mode === 'log' ? `
+      ${day === todayKey() ? `<div class="ext-row"><span>Chapitre pas fini ?</span>${[10, 15, 30].map(m => `<button type="button" class="btn tiny ghost" data-action="extend" data-id="${id}" data-min="${m}" ${minutes ? `data-resume="${minutes}"` : ''}>+${m} min</button>`).join('')}</div>` : ''}
       <label>Ce que tu as fait <small class="muted">(optionnel)</small><textarea name="note" rows="3" maxlength="200" placeholder="Ex : chapitre 3, fiches sur l'aphasie de Broca, exercices p. 40…"></textarea></label>
       <label>Temps réellement étudié (min)<input type="number" name="min" min="5" max="600" step="5" value="${len}" required></label>` : ''}
     <div class="form-actions"><button type="button" class="btn ghost" data-action="close-modal">Annuler</button><button class="btn primary" type="submit">${btn[mode]}</button></div>
@@ -1175,10 +1374,31 @@ function beginFocus(id) {
   const total = (b.end - b.start) * 60;
   S.timer = { id, total, endAt: Date.now() + total * 1000, paused: false, left: total };
   save(); renderFocus(); render();
-  if ('Notification' in window && Notification.permission === 'default') Notification.requestPermission().catch(() => {});
+  if (notifState() === 'default') { try { const r = Notification.requestPermission(); if (r && r.catch) r.catch(() => {}); } catch (e) { /* ancien navigateur */ } }
+}
+// +10 / +15 / +30 min : pendant le minuteur, ou juste après sa fin (studied = minutes déjà faites)
+function extendSession(id, add, studied) {
+  const T = S.timer && S.timer.id === id ? S.timer : null;
+  const b = findBlock(id); if (!b) return;
+  const running = T || studied;
+  const realEnd = running && id.startsWith(todayKey()) ? nowMin() + Math.round((T ? timeLeft() : 0) / 60) : 0;
+  const got = extendBlock(id, add, realEnd);
+  if (!got) return;
+  if (T) {
+    if (T.paused) T.left += got * 60; else T.endAt += got * 60000;
+    T.total += got * 60;
+    save(); renderFocus();
+  } else {
+    closeModal();
+    if (studied) {
+      S.timer = { id, total: (studied + got) * 60, endAt: Date.now() + got * 60000, paused: false, left: got * 60 };
+      save(); renderFocus(); render();
+    }
+  }
 }
 function renderFocus() {
   const el = $('#focus'), T = S.timer;
+  keepAwake(!!T);
   if (!T) { el.classList.add('hidden'); el.innerHTML = ''; return; }
   const b = findBlock(T.id);
   if (!b) { S.timer = null; save(); el.classList.add('hidden'); return; }
@@ -1199,6 +1419,7 @@ function renderFocus() {
       <button class="btn ghost" data-action="timer-pause" id="fPause">${T.paused ? '▶ Reprendre' : '⏸ Pause'}</button>
       <button class="btn primary" data-action="timer-done">J'ai fini ✓</button>
     </div>
+    <div class="ext-row center"><span>Finir le chapitre :</span>${[10, 15, 30].map(m => `<button class="btn tiny ghost" data-action="extend" data-id="${T.id}" data-min="${m}">+${m} min</button>`).join('')}</div>
   </div>`;
   el.classList.remove('hidden');
   updateFocus();
@@ -1222,9 +1443,7 @@ function finishFocus(auto) {
   renderFocus(); render();
   if (!S.log[T.id]) studyForm(T.id, 'log', studied);
   chime(); confetti(60);
-  if (auto && 'Notification' in window && Notification.permission === 'granted') {
-    try { new Notification('Session terminée ! 🦙', { body: 'Bravo ! Prends ta pause, tu l\'as méritée.', icon: 'icon.svg' }); } catch (e) { }
-  }
+  if (auto) notify('Session terminée ! 🦙', 'Bravo ! Prends ta pause, ou prolonge si ton chapitre n\'est pas fini.', 'focus');
 }
 
 /* ---------- Délégation d'événements ---------- */
@@ -1251,6 +1470,13 @@ document.addEventListener('click', e => {
     case 'edit-course': courseForm(course(id)); break;
     case 'del-course': { const c = course(id); if (c && confirm(`Supprimer « ${c.name} » ?`)) { S.courses = S.courses.filter(x => x.id !== id); commit(); toast('Cours supprimé'); } break; }
     case 'add-hobby': hobbyForm(); break;
+    case 'add-once': hobbyForm(null, el.dataset.day); break;
+    case 'extend-form': extendForm(id); break;
+    case 'extend': extendSession(id, +el.dataset.min, +el.dataset.resume || 0); break;
+    case 'extend-reset': setExtra(findBlock(id), 0); save(); closeModal(); render(); toast('Durée normale remise ✓'); break;
+    case 'notif-on': enableNotifs(); break;
+    case 'notif-off': S.profile.notifs = false; save(); render(); break;
+    case 'notif-test': testNotif(); break;
     case 'edit-hobby': hobbyForm(S.hobbies.find(h => h.id === id)); break;
     case 'del-hobby': { const h = S.hobbies.find(x => x.id === id); if (h && confirm(`Supprimer « ${h.name} » ?`)) { S.hobbies = S.hobbies.filter(x => x.id !== id); commit(); toast('Loisir supprimé'); } break; }
     case 'close-modal': closeModal(); break;
@@ -1322,9 +1548,11 @@ document.addEventListener('submit', e => {
     addLog(`manual|${uid()}`, { date, type: 'study', courseId, min: Math.max(5, +fd.get('min') || 60), note: String(fd.get('note') || '').trim(), manual: true }, course(courseId).name, '✍️');
   }
   if (f.id === 'hobbyForm') {
-    const data = { name: String(fd.get('name')).trim(), emoji: fd.get('emoji') || '✨', days: fd.getAll('days').map(Number), time: fd.get('time'), duration: +fd.get('duration') || 60 };
+    const once = fd.get('freq') === 'once';
+    const data = { name: String(fd.get('name')).trim(), emoji: fd.get('emoji') || '✨', date: once ? fd.get('date') : null, days: once ? [] : fd.getAll('days').map(Number), time: fd.get('time'), duration: +fd.get('duration') || 60 };
     if (!data.name) return;
-    if (!data.days.length) { toast('Choisis au moins un jour 🙂'); return; }
+    if (once && !data.date) { toast('Choisis une date 🙂'); return; }
+    if (!once && !data.days.length) { toast('Choisis au moins un jour 🙂'); return; }
     if (f.dataset.id) Object.assign(S.hobbies.find(h => h.id === f.dataset.id), data);
     else S.hobbies.push({ id: uid(), ...data });
     closeModal(); commit(); toast(`${data.emoji} <b>${esc(data.name)}</b> ajouté. ${esc(S.profile.llamaName)} adore ça !`);
@@ -1339,6 +1567,12 @@ document.addEventListener('submit', e => {
 });
 
 document.addEventListener('change', e => {
+  if (e.target.name === 'freq') {
+    const once = e.target.value === 'once', form = e.target.closest('form');
+    form.querySelector('.f-once').classList.toggle('hidden', !once);
+    form.querySelector('.f-week').classList.toggle('hidden', once);
+    return;
+  }
   const f = e.target.closest('#settingsForm');
   if (e.target.id === 'importFile') {
     const file = e.target.files[0]; if (!file) return;
@@ -1351,6 +1585,7 @@ document.addEventListener('change', e => {
   }
   if (!f) return;
   const { name, value, type } = e.target;
+  if (name === 'notifs') return;
   if (!(name in S.profile)) return;
   S.profile[name] = type === 'number' ? (value === '' ? S.profile[name] : +value) : value;
   save(); invalidate(); renderNav();
@@ -1361,12 +1596,14 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape' && modalOpen(
 
 /* ---------- Boucles ---------- */
 setInterval(() => { if (S.timer) updateFocus(); }, 1000);
+setInterval(checkReminders, 15000);
 setInterval(() => {
   decay(); save();
   if (!modalOpen() && ['today', 'llama'].includes(S.ui.view) && document.visibilityState === 'visible') render();
 }, 60000);
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') { decay(); save(); if (!modalOpen() && S.ui.view !== 'settings') render(); if (S.timer) updateFocus(); }
+  if (document.visibilityState === 'visible') { decay(); save(); if (!modalOpen() && S.ui.view !== 'settings') render(); if (S.timer) { keepAwake(true); updateFocus(); } checkReminders(); }
+
 });
 
 /* ---------- Démarrage ---------- */
