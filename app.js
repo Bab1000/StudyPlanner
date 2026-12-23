@@ -255,7 +255,11 @@ function buildDay(day) {
       // more > 0 : session prolongée · more < 0 : session finie plus tôt, la suite avance
       const len = more > 0 ? Math.max(base, makeRoom(fixed, t, t + base + more) - t) : Math.max(5, base + more);
       made.push({ type: 'study', start: t, end: t + len, idx: count, base });
-      t += len; studied += Math.max(len, base); count++; // finir plus tôt = du temps libre en plus, pas une session en plus
+      // Le maximum par jour compte le temps vraiment étudié (noté dans le journal), pas la durée du bloc :
+      // une session commencée en retard ou prolongée sans étudier plus ne « mange » pas la fin de journée.
+      const logged = S.log[`${day}|${t}|study`];
+      t += len; studied += logged ? logged.min : Math.max(len, base); count++; // finir plus tôt = du temps libre en plus
+
       if (t >= b) break; // la session a pris toute la place : on repart après ce qui suit
       const shortBr = +p.breakMin || 10;
       let long = count % 3 === 0;
@@ -390,17 +394,25 @@ function extendBlock(id, add, realEnd) {
   return got;
 }
 // Fait finir une session à l'heure réelle : le reste de la journée avance ou recule.
-function setEnd(id, end) {
+// live = minuteur lancé pendant cette session : le planning la suit, même après une longue pause.
+function setEnd(id, end, live) {
   const b = findBlock(id), day = id.split('|')[0];
   if (!b || b.type !== 'study' || day !== todayKey() || S.log[id]) return false;
   end = Math.ceil(end / 5) * 5;
   // Session d'un autre moment de la journée (rattrapage, ou prise à l'avance) : on ne touche pas au planning
-  if (nowMin() < b.start || nowMin() > b.end + 60 || end < b.start + 5 || Math.abs(end - b.end) < 5) return false;
+  if ((!live && (nowMin() < b.start || nowMin() > b.end + 60)) || end < b.start + 5 || Math.abs(end - b.end) < 5) return false;
   if (getDayBlocks(day).some(x => x.type === 'study' && x.start >= b.end && S.log[x.id])) return false;
   setExtra(b, end - b.start - b.base);
   const nb = findBlock(id);
   if (nb.end < end) setExtra(nb, nb.end - nb.start - nb.base); // bloqué par un loisir ou un examen
   return nb.end !== b.end;
+}
+// Minuteur en pause (ou en retard) : la session s'allonge en direct, et tout ce qui suit recule.
+function followTimer() {
+  const T = S.timer; if (!T || !T.live) return;
+  const b = findBlock(T.id); if (!b) return;
+  const want = nowMin() + Math.ceil(timeLeft() / 60);
+  if (want > b.end + 4 && setEnd(T.id, want, true)) { save(); if (!modalOpen()) render(); }
 }
 const tellEnd = early => toast(early ? '⏱ <b>Fini plus tôt !</b> La suite de la journée est avancée' : '⏱ Planning mis à jour avec l\'heure réelle');
 
@@ -1393,7 +1405,7 @@ function startFocus(id) {
 function beginFocus(id) {
   const b = findBlock(id); if (!b) return;
   const total = (b.end - b.start) * 60;
-  S.timer = { id, total, endAt: Date.now() + total * 1000, paused: false, left: total, idx: b.idx, before: b.end - b.start - b.base };
+  S.timer = { id, total, endAt: Date.now() + total * 1000, paused: false, left: total, idx: b.idx, before: b.end - b.start - b.base, live: nowMin() >= b.start - 15 && nowMin() <= b.end + 60 };
   if (nowMin() > b.start + 3 && setEnd(id, nowMin() + total / 60)) tellEnd(false); // commencée en retard
   save(); renderFocus(); render();
   if (notifState() === 'default') { try { const r = Notification.requestPermission(); if (r && r.catch) r.catch(() => {}); } catch (e) { /* ancien navigateur */ } }
@@ -1462,7 +1474,7 @@ function finishFocus(auto) {
   const studied = Math.max(5, Math.round((T.total - timeLeft()) / 60 / 5) * 5);
   const was = findBlock(T.id), wasEnd = was ? was.end : 0;
   S.timer = null;
-  if (was && !(nowMin() >= wasEnd && nowMin() <= wasEnd + 3) && setEnd(T.id, nowMin())) tellEnd(findBlock(T.id).end < wasEnd);
+  if (was && !(nowMin() >= wasEnd && nowMin() <= wasEnd + 3) && setEnd(T.id, nowMin(), T.live)) tellEnd(findBlock(T.id).end < wasEnd);
   save();
   document.title = 'Lama Planner · Blocus';
   renderFocus(); render();
@@ -1527,7 +1539,8 @@ document.addEventListener('click', e => {
       const T = S.timer; if (!T) break;
       if (T.paused) { T.paused = false; T.endAt = Date.now() + T.left * 1000; }
       else { T.left = timeLeft(); T.paused = true; }
-      save(); el.textContent = T.paused ? '▶ Reprendre' : '⏸ Pause'; updateFocus(); break;
+      followTimer(); save();
+ el.textContent = T.paused ? '▶ Reprendre' : '⏸ Pause'; updateFocus(); break;
     }
     case 'timer-done': finishFocus(false); break;
     case 'timer-quit': if (confirm('Quitter le mode focus ? La session ne sera pas cochée.')) {
@@ -1629,11 +1642,12 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape' && modalOpen(
 setInterval(() => { if (S.timer) updateFocus(); }, 1000);
 setInterval(checkReminders, 15000);
 setInterval(() => {
+  followTimer();
   decay(); save();
   if (!modalOpen() && ['today', 'llama'].includes(S.ui.view) && document.visibilityState === 'visible') render();
 }, 60000);
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') { decay(); save(); if (!modalOpen() && S.ui.view !== 'settings') render(); if (S.timer) { keepAwake(true); updateFocus(); } checkReminders(); }
+  if (document.visibilityState === 'visible') { followTimer(); decay(); save(); if (!modalOpen() && S.ui.view !== 'settings') render(); if (S.timer) { keepAwake(true); updateFocus(); } checkReminders(); }
 
 });
 
