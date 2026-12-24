@@ -296,6 +296,9 @@ p { margin: 0; }
 .wcol { display: flex; flex-direction: column; text-align: left; background: var(--card); backdrop-filter: blur(16px); border: 1px solid #fff; border-radius: 20px; padding: 10px; box-shadow: var(--shadow); transition: .2s; min-height: 280px; }
 .wcol:hover { transform: translateY(-3px); box-shadow: var(--shadow-lg); }
 .wcol.is-today { outline: 2px solid var(--pink); outline-offset: 2px; }
+.wcol.is-past { opacity: .82; }
+.wcol.is-past .wcol-head { background: rgba(43, 35, 80, .05); }
+
 .wcol.has-exam .wcol-head { background: var(--grad); color: #fff; }
 .wcol.has-exam .wcol-head small { color: rgba(255, 255, 255, .9); }
 .wcol-head { display: grid; justify-items: center; padding: 8px 4px; border-radius: 14px; background: var(--grad-soft); margin-bottom: 8px; }

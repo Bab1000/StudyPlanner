@@ -97,6 +97,7 @@ function defaults() {
     hobbies: [],
     log: {},
     pick: {},
+    dayStart: {}, // heure de début changée pour un jour : { 'AAAA-MM-JJ': 'HH:MM' }
     extra: {}, // prolongations : { 'AAAA-MM-JJ': { numéro de la session: minutes } }
     llama: { knowledge: 60, joy: 75, energy: 75, last: Date.now(), equipped: [], pets: 0 },
     timer: null,
@@ -198,7 +199,10 @@ function makeRoom(fixed, from, end) {
 
 function buildDay(day) {
   const p = S.profile, wd = parseKey(day).getDay();
-  const wake = toMin(p.wake), sS = Math.max(toMin(p.studyStart), wake), sE = toMin(p.studyEnd);
+  // Début changé pour ce jour : le réveil se place juste avant si elle commence plus tôt
+  const ds = (S.dayStart || {})[day];
+  const wake = ds ? Math.min(toMin(p.wake), toMin(ds) - 30) : toMin(p.wake);
+  const sS = ds ? toMin(ds) : Math.max(toMin(p.studyStart), wake), sE = toMin(p.studyEnd);
   let sleep = toMin(p.sleep); if (sleep <= wake) sleep += 1440;
   const fixed = [];
   const F = o => { if (o.end > o.start) fixed.push(o); };
@@ -734,9 +738,100 @@ function blockHTML(b, day) {
   </div>`;
 }
 
+/* ---------- Jours passés : ce qu'elle a noté ---------- */
+const firstDay = () => Object.values(S.log).reduce((m, e) => (e.date && e.date < m ? e.date : m), todayKey());
+const PAST_LABEL = {
+  routine: ['☀️', 'Réveil & petit-déj'], meal: ['🍽️', 'Repas'], break: ['☕', 'Pause'], hobby: ['💖', 'Loisir'],
+  exam: ['🎓', 'Examen'], calm: ['🚶‍♀️', 'Relecture calme'], detente: ['🎉', 'Décompresse'], rest: ['🌸', 'Repos'], sleep: ['🌙', 'Routine dodo'],
+};
+function pastEntries(day) {
+  const ref = finalizeDay(day, buildDay(day)); // pour retrouver le nom des loisirs, repas…
+  return Object.entries(S.log).filter(([, e]) => e.date === day).map(([id, e]) => {
+    const [d, st] = id.split('|'), planned = d === day;
+    let start = planned ? +st : null;
+    if (!planned && e.at > 1e9) { const t = new Date(e.at); start = Math.max(0, t.getHours() * 60 + t.getMinutes() - e.min); }
+    const c = e.type === 'study' ? course(e.courseId) : null, b = ref.find(x => x.id === id);
+    const [emoji, label] = PAST_LABEL[e.type] || ['✅', 'Fait'];
+    return { id, ...e, start, c, emoji: c ? '📚' : (b && b.emoji) || emoji, title: c ? c.name : e.type === 'study' ? 'Étude' : (b && b.title) || label };
+  }).sort((a, b) => (a.start ?? 9999) - (b.start ?? 9999));
+}
+function studiedByCourse(list) {
+  const m = new Map();
+  list.filter(x => x.type === 'study').forEach(x => { const k = x.c ? x.c.id : '?'; const o = m.get(k) || { c: x.c, min: 0 }; o.min += x.min; m.set(k, o); });
+  return [...m.values()].sort((a, b) => b.min - a.min);
+}
+function viewPast(day) {
+  const list = pastEntries(day), study = list.filter(x => x.type === 'study'), tot = sum(study, x => x.min);
+  const per = studiedByCourse(list);
+  const row = x => `<div class="blk t-${x.type} done" style="--c:${x.c ? x.c.color : TYPE_COLOR[x.type] || '#c4b5fd'}">
+    <div class="blk-time"><b>${x.start != null ? fmt(x.start) : '·'}</b><span>${x.start != null ? fmt(x.start + x.min) : ''}</span></div>
+    <div class="blk-card"><div class="blk-emoji">${x.emoji}</div>
+      <div class="blk-info"><div class="blk-title">${esc(x.title)}</div><div class="blk-sub">${x.type === 'study' ? `${x.note ? '✍️ ' + esc(x.note) + ' · ' : ''}${dur(x.min)}${x.manual ? ' · hors planning' : ''}` : dur(x.min)}</div></div>
+      <div class="blk-act"><span class="check on" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg></span></div>
+    </div></div>`;
+  return `
+  <header class="page-head">
+    <div>
+      <p class="eyebrow">Jour passé · ${longDate(day)}</p>
+      <h1>Ce que tu as fait <span class="sparkle">📖</span></h1>
+      <p class="lead">${tot ? `${dur(tot)} d'étude sur ${per.length} cours. ${tot >= 300 ? 'Quelle journée, bravo ! 💪' : 'Chaque session compte 🌸'}` : 'Rien n\'a été noté ce jour-là.'}</p>
+    </div>
+    ${per.length ? `<div class="chips">${per.map(o => `<span class="chip">${esc(o.c ? o.c.name : 'Étude')} · ${dur(o.min)}</span>`).join('')}</div>` : ''}
+  </header>
+  <div class="today-grid">
+    <section class="card timeline-card">
+      <div class="tl-head">
+        <div class="day-nav">
+          <button class="icon-btn" data-action="day-prev" ${day <= firstDay() ? 'disabled' : ''} aria-label="Jour précédent">‹</button>
+          <div class="day-label"><b>${DAYS_LONG[parseKey(day).getDay()]}</b><small>${shortDate(day)}</small></div>
+          <button class="icon-btn" data-action="day-next" aria-label="Jour suivant">›</button>
+          <button class="btn tiny ghost" data-action="day-today">Aujourd'hui</button>
+        </div>
+      </div>
+      <div class="mini-stats">
+        <span>📚 <b>${dur(tot)}</b> étudiées</span>
+        <span>✅ <b>${list.length}</b> fait</span>
+        ${S.courses.length ? `<button class="link-btn" data-action="log-manual" data-date="${day}">+ Étude oubliée ce jour-là</button>` : ''}
+      </div>
+      <div class="timeline">${list.length ? list.map(row).join('') : '<p class="muted">Aucun bloc coché ce jour-là.</p>'}</div>
+    </section>
+    <aside class="side-col">${llamaCard(true)}${examsCard()}</aside>
+  </div>`;
+}
+
+/* ---------- Commencer plus tôt / plus tard ---------- */
+const dayStartOf = day => (S.dayStart || {})[day] || fmt(Math.max(toMin(S.profile.studyStart), toMin(S.profile.wake)));
+function dayStartForm(day) {
+  const isToday = day === todayKey(), own = (S.dayStart || {})[day];
+  openModal(`<form id="dayStartForm" class="form" data-day="${day}">
+    <div class="modal-head"><h2>Heure de début 🕐</h2><button type="button" class="icon-btn" data-action="close-modal" aria-label="Fermer">✕</button></div>
+    <p class="muted">${isToday ? 'Aujourd\'hui' : longDate(day)}, tu commences à étudier à quelle heure ? Le reste de la journée se recalcule. Tes repas, loisirs et examens ne bougent pas.</p>
+    <label>Commencer à<input type="time" name="start" value="${dayStartOf(day)}" required></label>
+    ${isToday ? `<button type="button" class="btn ghost" data-action="day-start-now" data-day="${day}">▶ Je commence maintenant</button>` : ''}
+    ${own ? `<button type="button" class="link-btn" data-action="day-start-reset" data-day="${day}">Remettre l'heure habituelle (${fmt(Math.max(toMin(S.profile.studyStart), toMin(S.profile.wake)))})</button>` : ''}
+    <div class="form-actions"><button type="button" class="btn ghost" data-action="close-modal">Annuler</button><button class="btn primary" type="submit">Enregistrer</button></div>
+  </form>`);
+}
+function setDayStart(day, val) {
+  if (val && (toMin(val) < 300 || toMin(val) > toMin(S.profile.studyEnd) - 25)) { toast(`Choisis une heure entre 05:00 et ${fmt(toMin(S.profile.studyEnd) - 25)} 🙂`); return; }
+  // Une session déjà notée aujourd'hui : changer le début mélangerait la journée
+  if (day === todayKey() && getDayBlocks(day).some(b => b.type === 'study' && S.log[b.id])) {
+    toast('Tu as déjà noté une session aujourd\'hui : utilise plutôt ⏱ Prolonger, ou lance la prochaine session quand tu veux');
+    return;
+  }
+  updateDay(day, () => {
+    const d = { ...(S.dayStart || {}) };
+    if (val) d[day] = val; else delete d[day];
+    S.dayStart = d;
+  });
+  closeModal(); save(); render();
+  toast(`🕐 Début à ${dayStartOf(day)} · la journée est recalculée`);
+}
+
 function viewToday() {
   const today = todayKey();
-  const day = S.ui.day && S.ui.day >= today ? S.ui.day : today;
+  const day = S.ui.day || today;
+  if (day < today) return viewPast(day);
   const isToday = day === today;
   const blocks = getDayBlocks(day);
   const checkable = blocks.filter(b => CHECKABLE.has(b.type));
@@ -783,7 +878,7 @@ function viewToday() {
     <section class="card timeline-card">
       <div class="tl-head">
         <div class="day-nav">
-          <button class="icon-btn" data-action="day-prev" ${isToday ? 'disabled' : ''} aria-label="Jour précédent">‹</button>
+          <button class="icon-btn" data-action="day-prev" ${day <= firstDay() ? 'disabled' : ''} aria-label="Jour précédent">‹</button>
           <div class="day-label"><b>${isToday ? 'Aujourd\'hui' : DAYS_LONG[parseKey(day).getDay()]}</b><small>${shortDate(day)}</small></div>
           <button class="icon-btn" data-action="day-next" aria-label="Jour suivant">›</button>
           ${!isToday ? '<button class="btn tiny ghost" data-action="day-today">Aujourd\'hui</button>' : (blocks.some(b => nowMin() >= b.start && nowMin() < b.end) ? '<button class="btn tiny ghost" data-action="scroll-now">⏱ Maintenant</button>' : '')}
@@ -794,6 +889,7 @@ function viewToday() {
         <span>📚 <b>${dur(studiedMin)}</b> / ${dur(studyMin)} étudiées</span>
         <span>✅ <b>${done}/${checkable.length}</b> fait</span>
         ${subjects.length ? `<span class="subj">${subjects.map(c => `<i style="--c:${c.color}">${esc(c.name)}</i>`).join('')}</span>` : ''}
+        <button class="link-btn" data-action="day-start" data-day="${day}">🕐 Début ${dayStartOf(day)}${(S.dayStart || {})[day] ? ' (changé)' : ''}</button>
         ${isToday && S.courses.length ? '<button class="link-btn" data-action="log-manual">+ Étude hors planning</button>' : ''}
         <button class="link-btn" data-action="add-once" data-day="${day}">+ Activité ce jour-là</button>
         ${isToday && notifState() === 'default' ? '<button class="link-btn" data-action="notif-on">🔔 Activer les rappels</button>' : ''}
@@ -845,6 +941,13 @@ function viewWeek() {
     return out;
   };
   const cols = days.map(d => {
+    if (d < today) { // jour passé : ce qui a été étudié
+      const per = studiedByCourse(pastEntries(d)), tot = sum(per, o => o.min), dt = parseKey(d);
+      return `<button class="wcol is-past" data-action="goto-day" data-day="${d}">
+        <div class="wcol-head"><span>${DAYS_SHORT[dt.getDay()]}</span><b>${dt.getDate()}</b><small>${tot ? dur(tot) + ' ✓' : 'rien noté'}</small></div>
+        <div class="wcol-body">${per.map(o => `<div class="wb t-study" style="--c:${o.c ? o.c.color : TYPE_COLOR.study}"><span>${dur(o.min)}</span><b>📚 ${esc(o.c ? o.c.name : 'Étude')}</b></div>`).join('')}</div>
+      </button>`;
+    }
     const bl = getDayBlocks(d);
     const study = sum(bl.filter(b => b.type === 'study'), b => b.end - b.start);
     const ex = bl.filter(b => b.type === 'exam');
@@ -865,9 +968,11 @@ function viewWeek() {
   return `
   <header class="page-head">
     <div><p class="eyebrow">Ton planning</p><h1>Ta semaine <span class="sparkle">🗓️</span></h1>
-    <p class="lead">${shortDate(days[0])} → ${shortDate(days[6])} · ${dur(totalStudy)} de périodes d'étude, autour de tes loisirs et de tes examens. C'est toi qui choisis les cours.</p></div>
+    <p class="lead">${shortDate(days[0])} → ${shortDate(days[6])} · ${days[6] < today
+      ? `${dur(sum(days, d => sum(pastEntries(d).filter(x => x.type === 'study'), x => x.min)))} étudiées cette semaine-là. Touche un jour pour voir le détail.`
+      : `${dur(totalStudy)} de périodes d'étude, autour de tes loisirs et de tes examens. C'est toi qui choisis les cours.`}</p></div>
     <div class="seg">
-      <button class="icon-btn" data-action="week-prev" ${S.ui.week <= 0 ? 'disabled' : ''}>‹</button>
+      <button class="icon-btn" data-action="week-prev" ${start <= firstDay() ? 'disabled' : ''}>‹</button>
       <button class="btn tiny ghost" data-action="week-now">Cette semaine</button>
       <button class="icon-btn" data-action="week-next">›</button>
     </div>
@@ -1318,7 +1423,7 @@ function studyForm(id, mode, minutes) {
     <div class="form-actions"><button type="button" class="btn ghost" data-action="close-modal">Annuler</button><button class="btn primary" type="submit">${btn[mode]}</button></div>
   </form>`);
 }
-function manualForm(cid) {
+function manualForm(cid, date) {
   const today = todayKey();
   openModal(`<form id="manualForm" class="form">
     <div class="modal-head"><h2>Ajouter du temps d'étude ✍️</h2><button type="button" class="icon-btn" data-action="close-modal" aria-label="Fermer">✕</button></div>
@@ -1326,7 +1431,7 @@ function manualForm(cid) {
     <fieldset><legend>Cours</legend>${coursePicker(cid || null, today)}</fieldset>
     <label>Ce que tu as fait <small class="muted">(optionnel)</small><textarea name="note" rows="3" maxlength="200" placeholder="Ex : relu les fiches du chapitre 2"></textarea></label>
     <div class="fgrid">
-      <label>Date<input type="date" name="date" max="${today}" value="${today}" required></label>
+      <label>Date<input type="date" name="date" max="${today}" value="${date || today}" required></label>
       <label>Durée (min)<input type="number" name="min" min="5" max="600" step="5" value="60" required></label>
     </div>
     <div class="form-actions"><button type="button" class="btn ghost" data-action="close-modal">Annuler</button><button class="btn primary" type="submit">Ajouter ✓</button></div>
@@ -1495,12 +1600,15 @@ document.addEventListener('click', e => {
     case 'nav': S.ui.view = el.dataset.view; if (S.ui.view === 'week') S.ui.week = 0; save(); render(); window.scrollTo({ top: 0, behavior: 'smooth' }); break;
     case 'toggle': toggleBlock(id); break;
     case 'focus': startFocus(id); break;
-    case 'day-prev': { const d = addDays(S.ui.day || todayKey(), -1); S.ui.day = d < todayKey() ? null : d; render(); break; }
-    case 'day-next': S.ui.day = addDays(S.ui.day || todayKey(), 1); render(); break;
+    case 'day-prev': { const d = addDays(S.ui.day || todayKey(), -1); S.ui.day = d === todayKey() ? null : d; render(); break; }
+    case 'day-next': { const d = addDays(S.ui.day || todayKey(), 1); S.ui.day = d === todayKey() ? null : d; render(); break; }
+    case 'day-start': dayStartForm(el.dataset.day); break;
+    case 'day-start-now': setDayStart(el.dataset.day, fmt(Math.ceil(nowMin() / 5) * 5)); break;
+    case 'day-start-reset': setDayStart(el.dataset.day, null); break;
     case 'day-today': S.ui.day = null; render(); break;
     case 'scroll-now': { const n = $('#nowBlock'); if (n) n.scrollIntoView({ behavior: 'smooth', block: 'center' }); break; }
     case 'goto-day': S.ui.day = el.dataset.day === todayKey() ? null : el.dataset.day; S.ui.view = 'today'; save(); render(); window.scrollTo({ top: 0 }); break;
-    case 'week-prev': S.ui.week = Math.max(0, S.ui.week - 1); render(); break;
+    case 'week-prev': S.ui.week--; render(); break;
     case 'week-next': S.ui.week++; render(); break;
     case 'week-now': S.ui.week = 0; render(); break;
     case 'add-course': courseForm(); break;
@@ -1518,7 +1626,7 @@ document.addEventListener('click', e => {
     case 'del-hobby': { const h = S.hobbies.find(x => x.id === id); if (h && confirm(`Supprimer « ${h.name} » ?`)) { S.hobbies = S.hobbies.filter(x => x.id !== id); commit(); toast('Loisir supprimé'); } break; }
     case 'close-modal': closeModal(); break;
     case 'pick': studyForm(id, 'pick'); break;
-    case 'log-manual': manualForm(id); break;
+    case 'log-manual': manualForm(id, el.dataset.date); break;
     case 'journal': journalModal(id); break;
     case 'del-entry': if (confirm('Supprimer cette session du journal ?')) { removeLog(id); journalModal(el.dataset.course); } break;
     case 'add-off': {
@@ -1584,7 +1692,9 @@ document.addEventListener('submit', e => {
       addLog(id, { date: id.split('|')[0], type: 'study', courseId, min, note: String(fd.get('note') || '').trim() }, course(courseId).name, '📚');
     }
   }
+  if (f.id === 'dayStartForm') { setDayStart(f.dataset.day, fd.get('start')); return; }
   if (f.id === 'manualForm') {
+
     const courseId = fd.get('courseId');
     if (!courseId) { toast('Choisis un cours 🙂'); return; }
     const date = fd.get('date') > todayKey() ? todayKey() : fd.get('date');
